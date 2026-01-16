@@ -1,0 +1,164 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const WebSocket = require('ws');
+const crypto = require('crypto');
+const fs = require('fs');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: "*" } });
+
+// ── CONFIG ────────────────────────────────────────────────────────────────
+const KALSHI_WS_URL = 'wss://trading-api.kalshi.com/trade-api/v2'; // Production
+// const KALSHI_WS_URL = 'wss://demo-api.kalshi.co/trade-api/v2'; // Demo
+
+const API_KEY_ID       = 'YOUR_API_KEY_ID_HERE'; // ← Only needed if you later add authenticated WS features
+const PRIVATE_KEY_PATH = './kalshi_private_key.pem';
+let privateKey = '';
+try {
+  privateKey = fs.readFileSync(PRIVATE_KEY_PATH, 'utf8');
+} catch (e) {
+  console.log('Private key not loaded (optional for public data)');
+}
+
+const MARKETS_TO_WATCH = []; // We'll populate dynamically from active markets
+
+// ── SIGNATURE (optional for WS if public) ────────────────────────────────
+function generateSignature(timestamp) {
+  if (!privateKey) return '';
+  const sign = crypto.createSign('RSA-SHA256');
+  sign.update(timestamp);
+  sign.end();
+  return sign.sign(privateKey, 'base64');
+}
+
+// ── KALSHI WS (optional, keep for live updates) ──────────────────────────
+let kalshiWS = null;
+function connectToKalshi() {
+  // ... same as before, but we'll call this after fetching active tickers
+  // Subscribe to MARKETS_TO_WATCH
+}
+
+// For now, we'll focus on REST fetch for active tickers
+
+io.on('connection', (socket) => {
+  console.log('Browser connected');
+  socket.emit('status', 'Ready - Click Fetch Active Markets to start');
+});
+
+// ── SERVE DASHBOARD WITH ACTIVE MARKET CHECK ─────────────────────────────
+app.get('/', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ProbScout v1 - Active Markets Only</title>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <style>
+    body { font-family: Arial; background:#0d1117; color:#c9d1d9; padding:20px; }
+    h1 { color:#58a6ff; }
+    #status { color:#f0c674; font-weight:bold; }
+    button { background:#238636; color:white; border:none; padding:10px 20px; margin:10px; border-radius:6px; cursor:pointer; }
+    button:hover { background:#2ea043; }
+    .opportunity { background:#21262d; padding:12px; margin:10px 0; border-left:4px solid #238636; border-radius:4px; }
+    #opportunities { max-height:500px; overflow-y:auto; }
+  </style>
+</head>
+<body>
+  <h1>⏣ PROBSCOUT_V1 – Real-Time Active Scanner</h1>
+  <p id="status">Click "Fetch Active Markets & Scan" to load valid tickers</p>
+
+  <button onclick="fetchActiveMarkets()">Fetch Active Markets & Scan</button>
+  <button onclick="testRedirect()">Test a Known Active Ticker</button>
+
+  <div class="section">
+    <h2>Opportunities (Active Only)</h2>
+    <div id="opportunities">No data yet...</div>
+  </div>
+
+  <script>
+    const socket = io();
+    let activeTickers = new Set(); // Will store valid active tickers
+
+    socket.on('status', msg => document.getElementById('status').innerText = msg);
+
+    async function fetchActiveMarkets() {
+      document.getElementById('status').innerText = 'Fetching active markets from Kalshi...';
+      try {
+        let url = 'https://trading-api.kalshi.com/trade-api/v2/markets?status=open&limit=200';
+        // For demo: 'https://demo-api.kalshi.co/trade-api/v2/markets?status=open&limit=200'
+        
+        let allTickers = [];
+        while (url) {
+          const res = await fetch(url);
+          const data = await res.json();
+          data.markets.forEach(m => {
+            if (m.status === 'active' || m.status === 'open') {
+              allTickers.push(m.ticker);
+            }
+          });
+          url = data.cursor ? \`https://trading-api.kalshi.com/trade-api/v2/markets?status=open&limit=200&cursor=\${data.cursor}\` : null;
+        }
+
+        activeTickers = new Set(allTickers);
+        document.getElementById('status').innerText = \`Loaded \${activeTickers.size} active markets! Ready to scan.\`;
+        console.log('Active tickers loaded:', Array.from(activeTickers).slice(0,10)); // Debug
+
+        // Optional: Start WS subscription with these tickers (limited to ~50-100)
+        socket.emit('subscribe', Array.from(activeTickers).slice(0,50));
+      } catch (e) {
+        document.getElementById('status').innerText = 'Error fetching markets: ' + e.message;
+        console.error(e);
+      }
+    }
+
+    function executeTrade(ticker) {
+      if (!activeTickers.has(ticker)) {
+        alert(ticker + " is not active anymore - skipping!");
+        return;
+      }
+      const url = "https://kalshi.com/markets/" + ticker;
+      if (confirm("Open active Kalshi market: " + ticker + "?\\n" + url)) {
+        window.open(url, '_blank');
+      }
+    }
+
+    function testRedirect() {
+      // Use a known format; replace with real one from your fetch
+      executeTrade('BTC-26MAR-T100K'); // Example - will check if in activeTickers
+    }
+
+    socket.on('kalshi-update', data => {
+      let ticker = data.ticker || data.market_ticker || null;
+      if (!ticker || !activeTickers.has(ticker)) return; // Only process active!
+
+      let price = data.price || data.yes_price || 'N/A';
+      let volume = data.volume || 0;
+
+      // Your real condition here (temp: show all active for testing)
+      if (volume > 0) {  
+        const div = document.createElement('div');
+        div.className = 'opportunity';
+        div.innerHTML = \`
+          Ticker: <strong>\${ticker}</strong><br>
+          Price: \${price}<br>
+          Volume: \${volume.toLocaleString()}<br>
+          <button onclick="executeTrade('\${ticker}')">Execute Trade → Kalshi</button>
+          <small>\${new Date().toLocaleTimeString()}</small>
+        \`;
+        document.getElementById('opportunities').prepend(div);
+      }
+    });
+  </script>
+</body>
+</html>
+  `);
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`ProbScout active-only mode running on port ${PORT}`);
+});

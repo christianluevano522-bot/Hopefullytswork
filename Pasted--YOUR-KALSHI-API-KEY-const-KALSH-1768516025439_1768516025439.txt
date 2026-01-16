@@ -1,0 +1,120 @@
+// -----------------------------
+// YOUR KALSHI API KEY
+// -----------------------------
+const KALSHI_API_KEY = "YOUR_API_KEY_HERE";
+
+// Track executed trades to prevent duplicates
+const executedTrades = new Set(JSON.parse(localStorage.getItem("executedTrades") || "[]"));
+
+// Convert yesPrice (0-100) to probability
+function impliedProbability(price) {
+  return price / 100;
+}
+
+// Compute edge = AI model probability - market probability
+function computeEdge(market) {
+  const modelProb = market.modelProb || 0; // set from your AI agent
+  const marketProb = impliedProbability(market.yesPrice || 0);
+  return modelProb - marketProb;
+}
+
+// Fetch live markets from Kalshi API
+async function fetchMarketsFromKalshiAPI() {
+  const allMarkets = [];
+  let cursor = "";
+  const limit = 100;
+
+  try {
+    while (true) {
+      const url = `https://api.kalshi.com/trade-api/v2/markets?status=open&limit=${limit}${cursor ? `&cursor=${cursor}` : ""}`;
+      const response = await fetch(url, {
+        headers: { "Authorization": `Bearer ${KALSHI_API_KEY}` }
+      });
+      const data = await response.json();
+      if (!data.markets) break;
+
+      allMarkets.push(...data.markets);
+
+      if (!data.cursor) break;
+      cursor = data.cursor;
+    }
+  } catch (err) {
+    console.error("Failed to fetch markets:", err);
+  }
+
+  // Map markets with necessary fields
+  return allMarkets
+    .filter(m => m.status === "open" && new Date(m.end_time) > new Date()) // only truly live markets
+    .map(m => ({
+      id: m.id, // unique ID for duplicates
+      name: m.title || m.name,
+      yesPrice: m.yes_price || m.last_price || 0,
+      slug: m.slug || null, // official Kalshi slug
+      modelProb: m.modelProb || 0, // set from your AI agent
+    }));
+}
+
+// Get top 10 trades by edge
+function getTopMarkets(markets) {
+  // Compute edge for each market
+  markets.forEach(m => m.edge = computeEdge(m));
+
+  // Remove duplicates using Kalshi id + executed trades
+  const seen = new Set();
+  const uniqueMarkets = markets.filter(m => {
+    if (!m.id || seen.has(m.id) || executedTrades.has(m.id)) return false;
+    seen.add(m.id);
+    return true;
+  });
+
+  // Sort descending by edge
+  uniqueMarkets.sort((a, b) => (b.edge || 0) - (a.edge || 0));
+
+  // Take top 10
+  return uniqueMarkets.slice(0, 10);
+}
+
+// Execute trade safely
+function executeTrade(market) {
+  if (!market || !market.id) return;
+
+  executedTrades.add(market.id);
+  localStorage.setItem("executedTrades", JSON.stringify([...executedTrades]));
+
+  const url = market.slug
+    ? `https://kalshi.com/markets/${market.slug}`
+    : `https://kalshi.com/search?q=${encodeURIComponent(market.name)}`;
+
+  window.open(url, "_blank");
+  console.log("Executed trade:", market.name, url);
+}
+
+// Render top markets as buttons
+function renderTopMarkets(topMarkets) {
+  const container = document.getElementById("topMarketsContainer") || (() => {
+    const div = document.createElement("div");
+    div.id = "topMarketsContainer";
+    document.body.appendChild(div);
+    return div;
+  })();
+
+  container.innerHTML = "";
+
+  topMarkets.forEach(market => {
+    const btn = document.createElement("button");
+    btn.innerText = `Execute Trade: ${market.name} (Edge: ${market.edge.toFixed(3)})`;
+    btn.onclick = () => executeTrade(market);
+    container.appendChild(btn);
+  });
+}
+
+// Refresh top markets every 30 seconds
+async function refreshTopMarkets() {
+  const markets = await fetchMarketsFromKalshiAPI();
+  const topMarkets = getTopMarkets(markets);
+  renderTopMarkets(topMarkets);
+}
+
+// Initial load + refresh
+refreshTopMarkets();
+setInterval(refreshTopMarkets, 30000);

@@ -1,0 +1,74 @@
+// -----------------------------
+// Replace with your Kalshi API key
+// -----------------------------
+const KALSHI_API_KEY = "YOUR_API_KEY_HERE";
+
+// Track executed trades
+const executedTrades = new Set(JSON.parse(localStorage.getItem("executedTrades") || "[]"));
+
+// Fetch live markets from Kalshi API
+async function fetchMarketsFromKalshiAPI() {
+  const allMarkets = [];
+  let cursor = "";
+  const limit = 100;
+
+  try {
+    while (true) {
+      const url = `https://api.kalshi.com/trade-api/v2/markets?status=open&limit=${limit}${cursor ? `&cursor=${cursor}` : ""}`;
+      const response = await fetch(url, {
+        headers: {
+          "Authorization": `Bearer ${KALSHI_API_KEY}`
+        }
+      });
+      const data = await response.json();
+
+      if (!data.markets) break;
+      allMarkets.push(...data.markets);
+
+      if (!data.cursor) break;
+      cursor = data.cursor;
+    }
+  } catch (err) {
+    console.error("Failed to fetch markets:", err);
+  }
+
+  return allMarkets.map(m => ({
+    uniqueId: (m.ticker || m.market_ticker) + "_" + (m.series_ticker || ""),
+    name: m.title || m.name,
+    yesPrice: m.yes_price || m.last_price || 0,
+    categorySlug: m.series_ticker?.toLowerCase(),
+    marketSlug: (m.ticker || m.market_ticker || "").toLowerCase().replace(/[^a-z0-9-]/g, "-")
+  }));
+}
+
+// Get top 10 unique trade URLs
+async function getTopTradeURLs() {
+  const markets = await fetchMarketsFromKalshiAPI();
+
+  // Filter duplicates
+  const seen = new Set();
+  const uniqueMarkets = markets.filter(m => {
+    if (seen.has(m.uniqueId) || executedTrades.has(m.uniqueId)) return false;
+    seen.add(m.uniqueId);
+    return true;
+  });
+
+  // Take top 10
+  const top10 = uniqueMarkets.slice(0, 10);
+
+  // Track as executed to avoid duplicates next time
+  top10.forEach(m => executedTrades.add(m.uniqueId));
+  localStorage.setItem("executedTrades", JSON.stringify([...executedTrades]));
+
+  // Build URLs
+  const urls = top10.map(m =>
+    m.categorySlug && m.marketSlug
+      ? `https://kalshi.com/markets/${m.categorySlug}/${m.marketSlug}`
+      : `https://kalshi.com/search?q=${encodeURIComponent(m.name)}`
+  );
+
+  return urls;
+}
+
+// Example usage: get top 10 URLs
+getTopTradeURLs().then(urls => console.log("Top 10 trades:", urls));

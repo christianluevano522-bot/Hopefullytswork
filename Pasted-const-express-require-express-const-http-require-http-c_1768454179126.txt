@@ -1,0 +1,183 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const WebSocket = require('ws');
+const crypto = require('crypto');
+const fs = require('fs');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: "*" } });
+
+// ── CONFIG ────────────────────────────────────────────────────────────────
+const KALSHI_WS_URL = 'wss://trading-api.kalshi.com/trade-api/ws/v2'; // Production
+// const KALSHI_WS_URL = 'wss://demo-api.kalshi.co/trade-api/ws/v2';   // For testing
+
+const API_KEY_ID       = 'YOUR_API_KEY_ID_HERE';                  // ← MUST REPLACE
+const PRIVATE_KEY_PATH = './kalshi_private_key.pem';              // Upload your .pem here
+let privateKey;
+try {
+  privateKey = fs.readFileSync(PRIVATE_KEY_PATH, 'utf8');
+} catch (e) {
+  console.error('Failed to load private key:', e.message);
+}
+
+const MARKETS_TO_WATCH = [
+  'KXHIGHNY-25DEC25',             // Example: High NY approval
+  'KXBTCD-25JAN26-T100000',       // Example Bitcoin
+  'INX-26JAN26-5000',             // S&P example
+  // Add your favorite active tickers here (check Kalshi for current ones)
+];
+
+// ── SIGNATURE GENERATOR (Kalshi WS: sign timestamp only) ─────────────────
+function generateSignature(timestamp) {
+  if (!privateKey) return '';
+  const sign = crypto.createSign('RSA-SHA256');
+  sign.update(timestamp);
+  sign.end();
+  return sign.sign(privateKey, 'base64');
+}
+
+// ── KALSHI WEBSOCKET ─────────────────────────────────────────────────────
+let kalshiWS = null;
+
+function connectToKalshi() {
+  if (!privateKey) {
+    console.error('No private key loaded - cannot connect');
+    return;
+  }
+
+  const timestamp = Date.now().toString();
+  const signature = generateSignature(timestamp);
+
+  const headers = {
+    'KALSHI-ACCESS-KEY': API_KEY_ID,
+    'KALSHI-ACCESS-SIGNATURE': signature,
+    'KALSHI-ACCESS-TIMESTAMP': timestamp
+  };
+
+  kalshiWS = new WebSocket(KALSHI_WS_URL, { headers });
+
+  kalshiWS.on('open', () => {
+    console.log('Kalshi WebSocket connected!');
+    const subscription = {
+      type: 'subscribe',
+      channels: [
+        { name: 'ticker', market_tickers: MARKETS_TO_WATCH },
+        { name: 'orderbook_delta', market_tickers: MARKETS_TO_WATCH }
+      ]
+    };
+    kalshiWS.send(JSON.stringify(subscription));
+  });
+
+  kalshiWS.on('message', (data) => {
+    try {
+      const msg = JSON.parse(data.toString());
+      io.emit('kalshi-update', msg); // Broadcast to all connected browsers
+    } catch (e) {
+      console.error('Message parse error:', e);
+    }
+  });
+
+  kalshiWS.on('close', () => {
+    console.log('Kalshi WS closed - reconnecting in 5s...');
+    setTimeout(connectToKalshi, 5000);
+  });
+
+  kalshiWS.on('error', (err) => {
+    console.error('Kalshi WS error:', err.message);
+  });
+}
+
+connectToKalshi();
+
+// ── SOCKET.IO FOR FRONTEND ───────────────────────────────────────────────
+io.on('connection', (socket) => {
+  console.log('Browser client connected');
+  socket.emit('status', 'Real-time Kalshi feed active');
+});
+
+// ── SERVE THE FULL FRONTEND DASHBOARD ────────────────────────────────────
+app.get('/', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>ProbScout v1 – Real-Time Scanner</title>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; background:#0d1117; color:#c9d1d9; margin:0; padding:20px; }
+    h1 { color:#58a6ff; text-align:center; }
+    #status { color:#f0c674; font-weight:bold; text-align:center; }
+    .section { background:#161b22; padding:15px; margin:15px 0; border-radius:8px; border:1px solid #30363d; }
+    .opportunity { background:#21262d; padding:12px; margin:10px 0; border-left:4px solid #238636; border-radius:4px; }
+    button { background:#238636; color:white; border:none; padding:8px 16px; border-radius:6px; cursor:pointer; }
+    button:hover { background:#2ea043; }
+    #opportunities { max-height:400px; overflow-y:auto; }
+  </style>
+</head>
+<body>
+  <h1>⏣ PROBSCOUT_V1 – Institutional Grade Scanner</h1>
+  <div id="status">Connecting to Kalshi real-time feed...</div>
+
+  <div class="section">
+    <h2>Live Opportunities (High Confidence)</h2>
+    <div id="opportunities">Waiting for data...</div>
+  </div>
+
+  <script>
+    const socket = io();
+
+    socket.on('connect', () => {
+      document.getElementById('status').innerText = 'Connected! Monitoring Kalshi markets...';
+    });
+
+    socket.on('status', (msg) => {
+      document.getElementById('status').innerText = msg;
+    });
+
+    function executeTrade(ticker) {
+      if (confirm("Open Kalshi to trade " + ticker + "?\\n\\n(You'll be taken to the official market page)")) {
+        window.open("https://kalshi.com/markets/" + ticker, '_blank');
+      }
+    }
+
+    socket.on('kalshi-update', (data) => {
+      // Basic example: treat some updates as potential opportunities
+      // Customize this logic heavily for your real confidence/volume rules!
+      let ticker = data.market_ticker || data.ticker || 'UNKNOWN';
+      let price = data.price || data.yes_price || data.last_price || 'N/A';
+      let volume = data.volume || data.day_volume || 0;
+      let isOpportunity = (volume > 1000); // ← Your real condition here (e.g. confidence > 80%)
+
+      if (isOpportunity && ticker !== 'UNKNOWN') {
+        const oppDiv = document.createElement('div');
+        oppDiv.className = 'opportunity';
+        oppDiv.innerHTML = \`
+          <strong>Opportunity Detected!</strong><br>
+          Ticker: \${ticker}<br>
+          Price: \${price}<br>
+          Volume: \${volume.toLocaleString()}<br>
+          <button onclick="executeTrade('\${ticker}')">Execute Trade on Kalshi</button>
+          <small style="color:#8b949e;">\${new Date().toLocaleTimeString()}</small>
+        \`;
+        document.getElementById('opportunities').prepend(oppDiv);
+
+        // Optional: keep only last 20 opps
+        const opps = document.getElementById('opportunities');
+        if (opps.children.length > 20) opps.removeChild(opps.lastChild);
+      }
+    });
+  </script>
+</body>
+</html>
+  `);
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`ProbScout v1 running → http://localhost:${PORT}`);
+  console.log("Open the Webview in Replit to see the dashboard");
+});

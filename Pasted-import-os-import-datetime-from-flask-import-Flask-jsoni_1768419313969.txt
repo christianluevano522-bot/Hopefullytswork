@@ -1,0 +1,174 @@
+import os
+import datetime
+from flask import Flask, jsonify
+
+try:
+    from kalshi_python_sync import Configuration, KalshiClient
+except ImportError:
+    from kalshi_python import Configuration, KalshiClient
+
+app = Flask(__name__)
+
+# Kalshi configuration – keep your existing settings
+config = Configuration(
+    host="https://demo-api.kalshi.co/trade-api/v2"  # change to production when ready
+)
+
+PRIVATE_KEY_PATH = 'kalshi_private.pem'
+try:
+    with open(PRIVATE_KEY_PATH, "r") as f:
+        config.private_key_pem = f.read()
+except FileNotFoundError:
+    print(f"Private key not found: {PRIVATE_KEY_PATH}")
+
+config.api_key_id = os.environ.get('KALSHI_API_KEY_ID')
+client = KalshiClient(config)
+
+def calculate_time_left(close_time_str):
+    try:
+        close_time = datetime.datetime.fromisoformat(close_time_str.replace('Z', '+00:00'))
+        delta = close_time - datetime.datetime.now(datetime.timezone.utc)
+        if delta.total_seconds() <= 0:
+            return "Expired"
+        hours = delta.seconds // 3600
+        minutes = (delta.seconds % 3600) // 60
+        if delta.days > 0:
+            return f"{delta.days}d {hours}h"
+        return f"{hours}h {minutes}m"
+    except:
+        return "N/A"
+
+def fetch_all_open_markets():
+    """Fetch as many open markets as possible using pagination"""
+    markets = []
+    cursor = None
+    while True:
+        try:
+            params = {"status": "open", "limit": 500}
+            if cursor:
+                params["cursor"] = cursor
+            response = client.get_markets(**params)
+            new_markets = response.markets if hasattr(response, 'markets') else []
+            markets.extend(new_markets)
+            cursor = response.cursor if hasattr(response, 'cursor') else None
+            if not cursor:
+                break
+        except Exception as e:
+            print(f"Error fetching markets: {e}")
+            break
+    print(f"Fetched {len(markets)} open markets")
+    return markets
+
+def find_top_10_bets(markets, min_volume=1000, min_prob=0.80):
+    candidates = []
+
+    for market in markets:
+        if not hasattr(market, 'close_time') or not market.close_time:
+            continue
+
+        # Skip expired markets
+        try:
+            close_time = datetime.datetime.fromisoformat(market.close_time.replace('Z', '+00:00'))
+            if close_time <= datetime.datetime.now(datetime.timezone.utc):
+                continue
+        except:
+            continue
+
+        volume = getattr(market, 'volume', 0) or 0
+        if volume < min_volume:
+            continue
+
+        yes_bid = getattr(market, 'yes_bid', 0) or 0
+        no_bid = getattr(market, 'no_bid', 0) or 0
+
+        # Use the better (higher) bid as the confidence level
+        if yes_bid >= no_bid:
+            prob = yes_bid / 100.0
+            side = "YES"
+        else:
+            prob = no_bid / 100.0
+            side = "NO"
+
+        if prob >= min_prob:
+            candidates.append({
+                'ticker': market.ticker,
+                'title': market.title,
+                'side': side,
+                'prob_percent': round(prob * 100, 1),
+                'volume': volume,
+                'time_left': calculate_time_left(market.close_time)
+            })
+
+    # Sort by probability descending
+    candidates.sort(key=lambda x: x['prob_percent'], reverse=True)
+
+    # Return top 10
+    return candidates[:10]
+
+@app.route('/')
+def home():
+    return """
+    <html>
+    <head><title>ProbScout - Top 10 Bets</title>
+    <style>
+        body {font-family: Arial, sans-serif; margin: 20px;}
+        button {padding: 12px 24px; font-size: 16px;}
+        .bet {border: 1px solid #ddd; padding: 12px; margin: 12px 0; border-radius: 6px;}
+        .prob {font-weight: bold; color: #2c7e44;}
+    </style>
+    </head>
+    <body>
+        <h1>ProbScout – Top 10 Highest Confidence Bets</h1>
+        <button onclick="scan()">Scan Now</button>
+        <div id="results" style="margin-top: 20px;"></div>
+
+        <script>
+        async function scan() {
+            const results = document.getElementById('results');
+            results.innerHTML = '<p>Scanning Kalshi markets...</p>';
+            try {
+                const response = await fetch('/scan');
+                const data = await response.json();
+                if (data.status === 'success') {
+                    if (data.bets.length === 0) {
+                        results.innerHTML = '<p>No high-confidence bets found at the moment.</p>';
+                        return;
+                    }
+                    let html = '<h3>Top 10 Bets</h3>';
+                    data.bets.forEach(b => {
+                        html += `<div class="bet">
+                            <strong>${b.ticker}</strong> – ${b.title}<br>
+                            <span class="prob">Bet ${b.side} @ ${b.prob_percent}%</span><br>
+                            Volume: $${b.volume.toLocaleString()} | Expires in: ${b.time_left}
+                        </div>`;
+                    });
+                    results.innerHTML = html;
+                } else {
+                    results.innerHTML = `<p style="color:red;">Error: ${data.message}</p>`;
+                }
+            } catch (e) {
+                results.innerHTML = '<p style="color:red;">Connection error</p>';
+            }
+        }
+        </script>
+    </body>
+    </html>
+    """
+
+@app.route('/scan')
+def scan():
+    try:
+        markets = fetch_all_open_markets()
+        top_bets = find_top_10_bets(markets)
+        return jsonify({
+            'status': 'success',
+            'bets': top_bets
+        })
+    except Exception as e:
+        return jsonify({
+            'status': 'error',
+            'message': str(e)
+        })
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=8080, debug=True)

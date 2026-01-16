@@ -1,0 +1,94 @@
+// ==========================
+// Persistent executed trades
+// ==========================
+const executedTrades = new Set(JSON.parse(localStorage.getItem("executedTrades") || "[]"));
+
+// ==========================
+// Helper: convert price to implied probability
+// ==========================
+function impliedProbability(price) {
+  return price / 100; // adjust if your API uses 0-1 format
+}
+
+// ==========================
+// Compute edge for each market
+// ==========================
+function computeEdge(market) {
+  // Replace this with your AI agent's dynamic probability estimate
+  const modelProb = market.modelProb; 
+  const marketProb = impliedProbability(market.yesPrice);
+
+  return modelProb - marketProb;
+}
+
+// ==========================
+// Get top 10 markets
+// ==========================
+function getTopMarkets(markets) {
+  // Compute edge for all markets
+  const marketsWithEdge = markets.map(m => ({
+    ...m,
+    edge: computeEdge(m)
+  }));
+
+  // Remove markets that have already been executed
+  const filtered = marketsWithEdge.filter(m => !executedTrades.has(m.market_id));
+
+  // Sort by edge descending and take top 10
+  const top10 = filtered.sort((a, b) => b.edge - a.edge).slice(0, 10);
+
+  return top10;
+}
+
+// ==========================
+// Execute a trade
+// ==========================
+function executeTrade(market) {
+  if (!market || !market.categorySlug || !market.marketSlug) return;
+
+  // Track trade to avoid duplicates
+  executedTrades.add(market.market_id);
+  localStorage.setItem("executedTrades", JSON.stringify([...executedTrades]));
+
+  // Build the correct Kalshi URL
+  const url = `https://kalshi.com/markets/${market.categorySlug}/${market.marketSlug}`;
+  window.open(url, "_blank");
+
+  console.log("Executing trade:", market.name, url);
+}
+
+// ==========================
+// Fetch markets and display buttons
+// ==========================
+async function refreshTopMarkets() {
+  // ------------------
+  // 1. Fetch fresh market data from your AI agent / API
+  // ------------------
+  const markets = await fetchMarketsFromKalshiAPI(); // <-- replace with your fetch function
+
+  // ------------------
+  // 2. Compute top 10
+  // ------------------
+  const top10 = getTopMarkets(markets);
+
+  console.log("Top 10 Bets:", top10);
+
+  // ------------------
+  // 3. Render Execute buttons
+  // ------------------
+  const container = document.getElementById("topMarketsContainer");
+  container.innerHTML = ""; // clear old buttons
+
+  top10.forEach(market => {
+    const btn = document.createElement("button");
+    btn.innerText = `Execute Trade: ${market.name} (Edge: ${market.edge.toFixed(3)})`;
+    btn.onclick = () => executeTrade(market);
+    container.appendChild(btn);
+  });
+}
+
+// ==========================
+// Example: call refreshTopMarkets every 30 seconds
+// ==========================
+refreshTopMarkets();
+setInterval(refreshTopMarkets, 30000); // refresh every 30 sec

@@ -1,0 +1,99 @@
+// ------------------------------
+// Track executed trades
+// ------------------------------
+const executedTrades = new Set(JSON.parse(localStorage.getItem("executedTrades") || "[]"));
+
+// ------------------------------
+// Execute a trade safely
+// ------------------------------
+function executeTrade(market) {
+  if (!market || !market.market_id) return;
+
+  // Skip if already executed
+  if (executedTrades.has(market.market_id)) return;
+
+  // Track executed trade
+  executedTrades.add(market.market_id);
+  localStorage.setItem("executedTrades", JSON.stringify([...executedTrades]));
+
+  // Build correct URL
+  let url = "";
+  if (market.categorySlug && market.marketSlug) {
+    // Use official Kalshi URL
+    url = `https://kalshi.com/markets/${market.categorySlug}/${market.marketSlug}`;
+  } else {
+    // Fallback: search URL
+    url = `https://kalshi.com/search?q=${encodeURIComponent(market.name)}`;
+  }
+
+  window.open(url, "_blank");
+  console.log("Executing trade:", market.name, url);
+}
+
+// ------------------------------
+// Render top markets with buttons
+// ------------------------------
+function renderTopMarkets(markets) {
+  const container = document.getElementById("topMarketsContainer");
+  container.innerHTML = "";
+
+  // Filter out already executed trades
+  const unseenMarkets = markets.filter(m => !executedTrades.has(m.market_id));
+
+  // Take top 10 unseen markets
+  const top10 = unseenMarkets.slice(0, 10);
+
+  top10.forEach(market => {
+    const btn = document.createElement("button");
+    btn.innerText = `Execute Trade: ${market.name}`;
+    btn.onclick = () => executeTrade(market);
+    container.appendChild(btn);
+  });
+}
+
+// ------------------------------
+// Fetch live markets from Kalshi
+// ------------------------------
+async function fetchMarketsFromKalshiAPI() {
+  const allMarkets = [];
+  let cursor = "";
+  const limit = 100;
+
+  try {
+    while (true) {
+      const url = `https://api.elections.kalshi.com/trade-api/v2/markets?status=open&limit=${limit}${cursor ? `&cursor=${cursor}` : ""}`;
+      const response = await fetch(url);
+      const data = await response.json();
+
+      if (!data.markets) break;
+      allMarkets.push(...data.markets);
+
+      if (!data.cursor) break;
+      cursor = data.cursor;
+    }
+  } catch (err) {
+    console.error("Failed to fetch markets:", err);
+  }
+
+  return allMarkets.map(m => ({
+    market_id: m.ticker || m.market_ticker,
+    name: m.title || m.name,
+    yesPrice: m.yes_price || m.last_price || 0,
+    categorySlug: m.series_ticker?.toLowerCase(),
+    marketSlug: (m.ticker || m.market_ticker || "").toLowerCase().replace(/[^a-z0-9-]/g, "-")
+  }));
+}
+
+// ------------------------------
+// Refresh top markets and render buttons
+// ------------------------------
+async function refreshTopMarkets() {
+  const markets = await fetchMarketsFromKalshiAPI();
+  renderTopMarkets(markets);
+}
+
+// ------------------------------
+// Initial load + auto-refresh
+// ------------------------------
+refreshTopMarkets();
+setInterval(refreshTopMarkets, 30000);

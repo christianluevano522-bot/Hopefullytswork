@@ -1,0 +1,298 @@
+import os
+import datetime
+import uuid
+from flask import Flask, jsonify, request
+
+# Kalshi SDK - use the sync version (recommended in 2026)
+try:
+    from kalshi_python_sync import Configuration, KalshiClient
+    from kalshi_python_sync.models import CreateOrderRequest
+except ImportError:
+    print("Kalshi SDK not installed. Run: pip install kalshi_python_sync")
+    from kalshi_python import Configuration, KalshiClient   # fallback (older)
+
+app = Flask(__name__)
+
+# ==============================================
+#          KALSHI CONFIGURATION
+# ==============================================
+config = Configuration(
+    host="https://demo-api.kalshi.co/trade-api/v2"          # ← SAFE DEMO MODE
+    # For REAL money markets: "https://api.elections.kalshi.com/trade-api/v2"
+)
+
+# Private key file (must be uploaded to project root)
+PRIVATE_KEY_PATH = 'kalshi_private.pem'
+try:
+    with open(PRIVATE_KEY_PATH, "r") as f:
+        config.private_key_pem = f.read()
+except FileNotFoundError:
+    print(f"ERROR: Private key file '{PRIVATE_KEY_PATH}' not found!")
+
+# API Key ID from Replit Secrets
+config.api_key_id = os.environ.get('KALSHI_API_KEY_ID')
+if not config.api_key_id:
+    print("ERROR: KALSHI_API_KEY_ID not found in Replit Secrets!")
+
+# Create client
+try:
+    client = KalshiClient(config)
+except Exception as e:
+    print(f"Failed to initialize Kalshi client: {e}")
+    client = None
+
+# ==============================================
+#          HELPERS
+# ==============================================
+def calculate_time_left(close_time_str):
+    try:
+        ct = datetime.datetime.fromisoformat(close_time_str.replace('Z', '+00:00'))
+        delta = ct - datetime.datetime.now(datetime.timezone.utc)
+        if delta.total_seconds() <= 0:
+            return "Expired"
+        h = delta.seconds // 3600
+        m = (delta.seconds % 3600) // 60
+        return f"{delta.days}d {h}h" if delta.days > 0 else f"{h}h {m}m"
+    except:
+        return "N/A"
+
+def fetch_all_open_markets():
+    if client is None:
+        return []
+    markets = []
+    cursor = None
+    while True:
+        try:
+            params = {"status": "open", "limit": 500}
+            if cursor:
+                params["cursor"] = cursor
+            resp = client.get_markets(**params)
+            new_markets = getattr(resp, 'markets', [])
+            markets.extend(new_markets)
+            cursor = getattr(resp, 'cursor', None)
+            if not cursor:
+                break
+        except Exception as e:
+            print(f"Markets fetch error: {e}")
+            break
+    print(f"Total open markets fetched: {len(markets)}")
+    return markets
+
+def find_top_10_best_bets(markets, min_volume=1000, min_confidence=0.80):
+    candidates = []
+
+    for m in markets:
+        if not hasattr(m, 'close_time') or not m.close_time:
+            continue
+
+        ct = datetime.datetime.fromisoformat(m.close_time.replace('Z', '+00:00'))
+        if ct <= datetime.datetime.now(datetime.timezone.utc):
+            continue
+
+        vol = getattr(m, 'volume', 0) or 0
+        if vol < min_volume:
+            continue
+
+        yes_bid = getattr(m, 'yes_bid', 0) or 0
+        no_bid = getattr(m, 'no_bid', 0) or 0
+
+        if yes_bid >= no_bid:
+            confidence = yes_bid / 100.0
+            side = "YES"
+        else:
+            confidence = no_bid / 100.0
+            side = "NO"
+
+        if confidence >= min_confidence:
+            candidates.append({
+                'ticker': m.ticker,
+                'title': m.title,
+                'side': side,
+                'confidence': round(confidence * 100, 1),
+                'volume': vol,
+                'time_left': calculate_time_left(m.close_time)
+            })
+
+    candidates.sort(key=lambda x: x['confidence'], reverse=True)
+    return candidates[:10]
+
+# ==============================================
+#          ROUTES
+# ==============================================
+@app.route('/')
+def home():
+    return """
+    <html>
+    <head>
+        <title>ProbScout – Top 10 Confidence Bets</title>
+        <style>
+            body {font-family: system-ui, sans-serif; max-width: 900px; margin: 0 auto; padding: 20px;}
+            h1 {color: #1a1a1a;}
+            button {padding: 10px 20px; font-size: 16px; cursor: pointer;}
+            .bet-card {
+                border: 1px solid #ddd;
+                border-radius: 8px;
+                padding: 16px;
+                margin: 16px 0;
+                background: #f9f9f9;
+            }
+            .prob {font-size: 1.3em; font-weight: bold; color: #006600;}
+            .trade-btn {
+                background: #0066cc;
+                color: white;
+                border: none;
+                padding: 8px 16px;
+                border-radius: 4px;
+                cursor: pointer;
+                margin-top: 8px;
+            }
+            .trade-btn:hover {background: #0055aa;}
+        </style>
+    </head>
+    <body>
+        <h1>Top 10 Highest Confidence Bets on Kalshi</h1>
+        <button onclick="scan()">Scan All Markets</button>
+        <div id="results" style="margin-top: 24px;"></div>
+
+        <script>
+        async function scan() {
+            const resDiv = document.getElementById('results');
+            resDiv.innerHTML = '<p style="color:#666;">Scanning all open Kalshi markets...</p>';
+
+            try {
+                const r = await fetch('/scan');
+                const data = await r.json();
+
+                if (data.status !== 'success') {
+                    resDiv.innerHTML = `<p style="color:red;">Error: ${data.message}</p>`;
+                    return;
+                }
+
+                if (data.bets.length === 0) {
+                    resDiv.innerHTML = '<p>No sufficiently confident bets found right now.</p>';
+                    return;
+                }
+
+                let html = '<h3>Top 10 Best Bets (by confidence)</h3>';
+                data.bets.forEach(b => {
+                    html += `
+                    <div class="bet-card">
+                        <strong>${b.ticker}</strong> – ${b.title}<br>
+                        <span class="prob">Bet ${b.side} @ ${b.confidence}% confidence</span><br>
+                        Volume: $${b.volume.toLocaleString()} • Expires in: ${b.time_left}<br>
+                        <button class="trade-btn" 
+                                onclick="placeOrder('${b.ticker}', '${b.side}', 95, 'buy')">
+                            Buy YES @ 95¢
+                        </button>
+                        <button class="trade-btn" 
+                                onclick="placeOrder('${b.ticker}', '${b.side === 'YES' ? 'no' : 'yes'}', 5, 'buy')"
+                                style="background:#cc0000;">
+                            Buy Opposite @ 5¢
+                        </button>
+                    </div>`;
+                });
+                resDiv.innerHTML = html;
+            } catch (e) {
+                resDiv.innerHTML = '<p style="color:red;">Failed to connect to server</p>';
+            }
+        }
+
+        async function placeOrder(ticker, side, price, action) {
+            const qty = prompt(`How many contracts to ${action}? (1–50 recommended for testing)`, "1");
+            if (!qty || isNaN(qty) || qty < 1) return;
+
+            const totalEst = (qty * price / 100).toFixed(2);
+            if (!confirm(
+                `CONFIRM TRADE\n\n` +
+                `Ticker: ${ticker}\n` +
+                `Side: ${side.toUpperCase()}\n` +
+                `Action: ${action.toUpperCase()}\n` +
+                `Quantity: ${qty}\n` +
+                `Limit price: ${price}¢\n` +
+                `Estimated cost: $${totalEst}\n\n` +
+                `⚠️ This will place a REAL order in production mode!`
+            )) return;
+
+            const resDiv = document.getElementById('results');
+            const statusP = document.createElement('p');
+            statusP.textContent = 'Placing order...';
+            resDiv.appendChild(statusP);
+
+            try {
+                const r = await fetch('/place_order', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ticker, side, action, count: parseInt(qty), price})
+                });
+
+                const data = await r.json();
+                statusP.textContent = data.status === 'success'
+                    ? `SUCCESS! Order ID: ${data.order_id || '(placed)'}`
+                    : `Failed: ${data.message}`;
+                statusP.style.color = data.status === 'success' ? 'green' : 'red';
+            } catch (e) {
+                statusP.textContent = 'Connection error';
+                statusP.style.color = 'red';
+            }
+        }
+        </script>
+    </body>
+    </html>
+    """
+
+@app.route('/scan')
+def scan():
+    try:
+        markets = fetch_all_open_markets()
+        top_bets = find_top_10_bets(markets)
+        return jsonify({
+            'status': 'success',
+            'bets': top_bets
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)})
+
+@app.route('/place_order', methods=['POST'])
+def place_order():
+    if client is None:
+        return jsonify({'status': 'error', 'message': 'Kalshi client not initialized'}), 500
+
+    try:
+        data = request.json
+        ticker = data['ticker']
+        side = data['side']          # 'yes' or 'no'
+        action = data['action']      # 'buy' or 'sell'
+        count = int(data['count'])
+        price = int(data['price'])   # cents 1–99
+
+        if count < 1 or count > 100:   # basic safety limit
+            return jsonify({'status': 'error', 'message': 'Quantity must be 1–100'}), 400
+
+        order = CreateOrderRequest(
+            ticker=ticker,
+            action=action,
+            side=side,
+            count=count,
+            type="limit",
+            client_order_id=str(uuid.uuid4()),
+            yes_price=price if side == "yes" else None,
+            no_price=price if side == "no" else None,
+            time_in_force="good_til_cancel"
+        )
+
+        resp = client.create_order(order)
+        order_id = getattr(resp.order, 'order_id', None) if hasattr(resp, 'order') else None
+
+        print(f"Order placed: {action.upper()} {count} {side.upper()} {ticker} @ {price}¢ → ID: {order_id}")
+
+        return jsonify({
+            'status': 'success',
+            'order_id': order_id,
+            'message': 'Order submitted successfully'
+        })
+    except Exception as e:
+        print(f"Order placement error: {e}")
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=8080, debug=True)

@@ -1,0 +1,137 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: "*" } });
+
+// ── CONFIG ────────────────────────────────────────────────────────────────
+const KALSHI_API_BASE = 'https://trading-api.kalshi.com/trade-api/v2';
+
+io.on('connection', (socket) => {
+  console.log('Browser connected');
+  socket.emit('status', 'Ready – click Initiate Scan');
+});
+
+// Serve dashboard
+app.get('/', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>ProbScout v1 – Scanner</title>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <style>
+    body { font-family: Arial; background:#0d1117; color:#c9d1d9; padding:20px; }
+    h1 { color:#58a6ff; text-align:center; }
+    #status { color:#f0c674; font-weight:bold; text-align:center; margin:15px 0; }
+    button { background:#238636; color:white; border:none; padding:10px 20px; margin:10px; border-radius:6px; cursor:pointer; font-size:16px; }
+    button:hover { background:#2ea043; }
+    .opportunity { background:#21262d; padding:15px; margin:12px 0; border-left:5px solid #238636; border-radius:6px; }
+    #opportunities { max-height:600px; overflow-y:auto; }
+  </style>
+</head>
+<body>
+  <h1>⏣ PROBSCOUT_V1</h1>
+  <p id="status">Waiting...</p>
+
+  <button onclick="initiateScan()">Initiate Scan</button>
+
+  <div>
+    <h2>Opportunities</h2>
+    <div id="opportunities">Start scan to see results...</div>
+  </div>
+
+  <script>
+    const socket = io();
+    let activeSeries = new Set();
+
+    socket.on('status', (msg) => {
+      document.getElementById('status').innerText = msg;
+    });
+
+    async function initiateScan() {
+      const status = document.getElementById('status');
+      status.innerText = 'Scanning Kalshi active markets...';
+
+      try {
+        let url = '${KALSHI_API_BASE}/markets?status=open&limit=200';
+        let tickers = [];
+
+        while (url) {
+          const res = await fetch(url);
+          if (!res.ok) throw new Error('API error: ' + res.status);
+          const data = await res.json();
+
+          data.markets.forEach(m => {
+            if (m.status === 'active' || m.status === 'open') {
+              tickers.push(m.ticker);
+              const series = m.ticker.split(/[-T]/)[0].toLowerCase();
+              activeSeries.add(series);
+            }
+          });
+
+          url = data.cursor ? \`${KALSHI_API_BASE}/markets?status=open&limit=200&cursor=\${data.cursor}\` : null;
+        }
+
+        status.innerText = \`Loaded \${activeSeries.size} active series. Ready!\`;
+      } catch (e) {
+        status.innerText = 'Error: ' + e.message;
+      }
+    }
+
+    // IMPROVED: One-click redirect to best possible series URL
+    function execute(series) {
+      if (!series) return;
+
+      let slug = '';
+      // Add known good slugs from real Kalshi examples
+      if (series.includes('kxhighden')) {
+        slug = '/highest-temperature-in-denver';
+      } else if (series.includes('kxhighny')) {
+        slug = ''; // plain works for NY
+      } else if (series.includes('kxinx')) {
+        slug = '/sp-500-range';
+      } else if (series.includes('kxnasdaq')) {
+        slug = '/nasdaq-range';
+      } // Add more as you see patterns in your tickers
+
+      const kalshiUrl = \`https://kalshi.com/markets/\${series}\${slug}\`;
+
+      window.open(kalshiUrl, '_blank');
+    }
+
+    // Demo opportunity display (replace with your real WS/logic)
+    // For now, simulate after scan
+    function showDemoOpportunity() {
+      const fakeTicker = 'KXHIGHDEN-26JAN20-T45'; // change to real from your log
+      const series = fakeTicker.split(/[-T]/)[0].toLowerCase();
+
+      if (activeSeries.has(series)) {
+        const div = document.createElement('div');
+        div.className = 'opportunity';
+        div.innerHTML = \`
+          <strong>Detected:</strong> \${fakeTicker}<br>
+          <button onclick="execute('\${series}')">Execute</button>
+        \`;
+        document.getElementById('opportunities').prepend(div);
+      }
+    }
+
+    // Call demo after scan (remove later)
+    setTimeout(() => {
+      if (activeSeries.size > 0) showDemoOpportunity();
+    }, 2000); // simulate delay
+  </script>
+</body>
+</html>
+  `);
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(\`ProbScout on port ${PORT}\`);
+});

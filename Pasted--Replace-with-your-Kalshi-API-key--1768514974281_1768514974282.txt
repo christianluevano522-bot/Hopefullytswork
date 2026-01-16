@@ -1,0 +1,94 @@
+// -----------------------------
+// Replace with your Kalshi API key
+// -----------------------------
+const KALSHI_API_KEY = "YOUR_API_KEY_HERE";
+
+// Track executed trades
+const executedTrades = new Set(JSON.parse(localStorage.getItem("executedTrades") || "[]"));
+
+// Convert yesPrice to market implied probability
+function impliedProbability(price) {
+  return price / 100; // assuming price is 0-100 scale
+}
+
+// Compute edge: model probability minus market probability
+function computeEdge(market) {
+  // market.modelProb must exist from your AI model
+  return (market.modelProb || 0) - impliedProbability(market.yesPrice || 0);
+}
+
+// Fetch live markets from Kalshi API
+async function fetchMarketsFromKalshiAPI() {
+  const allMarkets = [];
+  let cursor = "";
+  const limit = 100;
+
+  try {
+    while (true) {
+      const url = `https://api.kalshi.com/trade-api/v2/markets?status=open&limit=${limit}${cursor ? `&cursor=${cursor}` : ""}`;
+      const response = await fetch(url, {
+        headers: {
+          "Authorization": `Bearer ${KALSHI_API_KEY}`
+        }
+      });
+      const data = await response.json();
+
+      if (!data.markets) break;
+      allMarkets.push(...data.markets);
+
+      if (!data.cursor) break;
+      cursor = data.cursor;
+    }
+  } catch (err) {
+    console.error("Failed to fetch markets:", err);
+  }
+
+  return allMarkets.map(m => ({
+    uniqueId: m.id || (m.ticker + "_" + m.series_ticker),
+    name: m.title || m.name,
+    yesPrice: m.yes_price || m.last_price || 0,
+    categorySlug: m.series_ticker?.toLowerCase(),
+    marketSlug: (m.ticker || "").toLowerCase().replace(/[^a-z0-9-]/g, "-"),
+    modelProb: m.modelProb || 0 // <-- set this from your AI agent
+  }));
+}
+
+// Get top 10 trades based on edge
+async function getTopTradeURLs() {
+  const markets = await fetchMarketsFromKalshiAPI();
+
+  // Compute edge for each market
+  markets.forEach(m => m.edge = computeEdge(m));
+
+  // Filter duplicates by uniqueId
+  const uniqueMarkets = [];
+  const seen = new Set();
+  for (const m of markets) {
+    if (!seen.has(m.uniqueId) && !executedTrades.has(m.uniqueId)) {
+      uniqueMarkets.push(m);
+      seen.add(m.uniqueId);
+    }
+  }
+
+  // Sort by edge descending
+  uniqueMarkets.sort((a, b) => (b.edge || 0) - (a.edge || 0));
+
+  // Take top 10
+  const top10 = uniqueMarkets.slice(0, 10);
+
+  // Track executed trades
+  top10.forEach(m => executedTrades.add(m.uniqueId));
+  localStorage.setItem("executedTrades", JSON.stringify([...executedTrades]));
+
+  // Build URLs
+  const urls = top10.map(m =>
+    m.categorySlug && m.marketSlug
+      ? `https://kalshi.com/markets/${m.categorySlug}/${m.marketSlug}`
+      : `https://kalshi.com/search?q=${encodeURIComponent(m.name)}`
+  );
+
+  return urls;
+}
+
+// Example usage
+getTopTradeURLs().then(urls => console.log("Top 10 AI trades:", urls));

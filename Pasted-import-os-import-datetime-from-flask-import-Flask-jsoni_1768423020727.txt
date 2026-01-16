@@ -1,0 +1,211 @@
+import os
+import datetime
+from flask import Flask, jsonify
+
+# Try preferred (newer) SDK first, fallback to older if needed
+try:
+    from kalshi_python_sync import Configuration, KalshiClient
+except ImportError:
+    try:
+        from kalshi_python import Configuration, KalshiClient
+    except ImportError:
+        print("Kalshi SDK not found. Please run: pip install kalshi_python_sync")
+
+app = Flask(__name__)
+
+# ==============================================
+#          KALSHI API CONFIGURATION
+# ==============================================
+config = Configuration(
+    host="https://demo-api.kalshi.co/trade-api/v2"          # ← DEMO (safe) by default
+    # Switch to real trading when ready: "https://api.elections.kalshi.com/trade-api/v2"
+)
+
+# Private key file (uploaded by you)
+PRIVATE_KEY_PATH = 'kalshi_private.pem'  # ← change if your filename is different
+try:
+    with open(PRIVATE_KEY_PATH, "r") as f:
+        config.private_key_pem = f.read()
+except FileNotFoundError:
+    print(f"ERROR: Private key file not found at {PRIVATE_KEY_PATH}")
+
+# API Key ID from Replit Secrets
+config.api_key_id = os.environ.get('KALSHI_API_KEY_ID')
+if not config.api_key_id:
+    print("ERROR: KALSHI_API_KEY_ID not set in Secrets!")
+
+# Initialize client
+try:
+    client = KalshiClient(config)
+except Exception as e:
+    print(f"Kalshi client failed to initialize: {e}")
+    client = None
+
+# ==============================================
+#          HELPERS
+# ==============================================
+def calculate_time_left(close_time_str):
+    try:
+        ct = datetime.datetime.fromisoformat(close_time_str.replace('Z', '+00:00'))
+        delta = ct - datetime.datetime.now(datetime.timezone.utc)
+        if delta.total_seconds() <= 0:
+            return "Expired"
+        h = delta.seconds // 3600
+        m = (delta.seconds % 3600) // 60
+        return f"{delta.days}d {h}h" if delta.days > 0 else f"{h}h {m}m"
+    except:
+        return "N/A"
+
+def fetch_all_open_markets():
+    if client is None:
+        return []
+    markets = []
+    cursor = None
+    while True:
+        try:
+            params = {"status": "open", "limit": 500}
+            if cursor:
+                params["cursor"] = cursor
+            resp = client.get_markets(**params)
+            new_markets = getattr(resp, 'markets', [])
+            markets.extend(new_markets)
+            cursor = getattr(resp, 'cursor', None)
+            if not cursor:
+                break
+        except Exception as e:
+            print(f"Error fetching markets: {e}")
+            break
+    print(f"Total open markets: {len(markets)}")
+    return markets
+
+def find_top_10_best_bets(markets, min_volume=1000, min_confidence=0.80):
+    candidates = []
+    for m in markets:
+        if not hasattr(m, 'close_time') or not m.close_time:
+            continue
+        ct = datetime.datetime.fromisoformat(m.close_time.replace('Z', '+00:00'))
+        if ct <= datetime.datetime.now(datetime.timezone.utc):
+            continue
+        vol = getattr(m, 'volume', 0) or 0
+        if vol < min_volume:
+            continue
+        yes_bid = getattr(m, 'yes_bid', 0) or 0
+        no_bid = getattr(m, 'no_bid', 0) or 0
+        if yes_bid >= no_bid:
+            conf = yes_bid / 100.0
+            side = "YES"
+        else:
+            conf = no_bid / 100.0
+            side = "NO"
+        if conf >= min_confidence:
+            candidates.append({
+                'ticker': m.ticker,
+                'title': m.title,
+                'side': side,
+                'confidence': round(conf * 100, 1),
+                'volume': vol,
+                'time_left': calculate_time_left(m.close_time)
+            })
+    candidates.sort(key=lambda x: x['confidence'], reverse=True)
+    return candidates[:10]
+
+# ==============================================
+#          ROUTES
+# ==============================================
+@app.route('/')
+def home():
+    return """
+    <html>
+    <head>
+        <title>ProbScout - Top Confidence Bets</title>
+        <style>
+            body {font-family: Arial, sans-serif; max-width: 1000px; margin: 0 auto; padding: 20px;}
+            h1 {color: #222;}
+            button {padding: 12px 24px; font-size: 16px; cursor: pointer; margin-bottom: 20px;}
+            .bet {
+                border: 1px solid #ddd;
+                border-radius: 8px;
+                padding: 16px;
+                margin: 16px 0;
+                background: #f9f9f9;
+            }
+            .conf {
+                font-size: 1.4em;
+                font-weight: bold;
+                color: #006600;
+            }
+            .execute-btn {
+                background: #0066cc;
+                color: white;
+                border: none;
+                padding: 10px 20px;
+                border-radius: 6px;
+                cursor: pointer;
+                font-size: 15px;
+                margin-top: 12px;
+            }
+            .execute-btn:hover {background: #0055aa;}
+        </style>
+    </head>
+    <body>
+        <h1>Top 10 Highest Confidence Bets</h1>
+        <button onclick="scan()">Scan All Markets</button>
+        <div id="results" style="margin-top: 24px;"></div>
+
+        <script>
+        async function scan() {
+            const res = document.getElementById('results');
+            res.innerHTML = '<p style="color:#666;">Scanning all open Kalshi markets...</p>';
+
+            try {
+                const r = await fetch('/scan');
+                const data = await r.json();
+
+                if (data.status !== 'success') {
+                    res.innerHTML = `<p style="color:red;">Error: ${data.message}</p>`;
+                    return;
+                }
+
+                if (data.bets.length === 0) {
+                    res.innerHTML = '<p>No high-confidence bets found at this moment.</p>';
+                    return;
+                }
+
+                let html = '<h3>Top 10 Bets (Highest Confidence First)</h3>';
+                data.bets.forEach(b => {
+                    const url = `https://kalshi.com/markets/${b.ticker}`;
+                    html += `
+                    <div class="bet">
+                        <strong>${b.ticker}</strong> – ${b.title}<br>
+                        <span class="conf">Bet ${b.side} @ ${b.confidence}%</span><br>
+                        Volume: $${b.volume.toLocaleString()} • Expires in: ${b.time_left}<br>
+                        <button class="execute-btn"
+                                onclick="window.open('${url}', '_blank')">
+                            Execute Trade
+                        </button>
+                    </div>`;
+                });
+                res.innerHTML = html;
+            } catch (e) {
+                res.innerHTML = '<p style="color:red;">Failed to load data</p>';
+            }
+        }
+        </script>
+    </body>
+    </html>
+    """
+
+@app.route('/scan')
+def scan():
+    try:
+        markets = fetch_all_open_markets()
+        top_bets = find_top_10_best_bets(markets)
+        return jsonify({
+            'status': 'success',
+            'bets': top_bets
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)})
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=8080, debug=True)

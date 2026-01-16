@@ -1,0 +1,133 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: "*" } });
+
+// ── CONFIG ────────────────────────────────────────────────────────────────
+const KALSHI_API_BASE = 'https://trading-api.kalshi.com/trade-api/v2'; // Production public endpoint
+
+io.on('connection', (socket) => {
+  console.log('Browser client connected');
+  socket.emit('status', 'Ready — click Initiate Scan to load active markets');
+});
+
+// Serve the full dashboard (single page)
+app.get('/', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>ProbScout v1 – Real-Time Scanner</title>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; background:#0d1117; color:#c9d1d9; margin:0; padding:20px; }
+    h1 { color:#58a6ff; text-align:center; }
+    #status { color:#f0c674; font-weight:bold; text-align:center; margin:15px 0; }
+    button { background:#238636; color:white; border:none; padding:10px 20px; margin:10px; border-radius:6px; cursor:pointer; font-size:16px; }
+    button:hover { background:#2ea043; }
+    .opportunity { background:#21262d; padding:15px; margin:12px 0; border-left:5px solid #238636; border-radius:6px; }
+    #opportunities { max-height:600px; overflow-y:auto; }
+  </style>
+</head>
+<body>
+  <h1>⏣ PROBSCOUT_V1 – Institutional Grade Scanner</h1>
+  <p id="status">Waiting...</p>
+
+  <button onclick="initiateScan()">Initiate Scan</button>
+
+  <div class="section">
+    <h2>Live Opportunities (Active Only)</h2>
+    <div id="opportunities">No results yet. Start scan...</div>
+  </div>
+
+  <script>
+    const socket = io();
+    let activeSeries = new Set(); // Store unique series codes for safe linking
+
+    socket.on('status', (msg) => {
+      document.getElementById('status').innerText = msg;
+    });
+
+    async function initiateScan() {
+      const status = document.getElementById('status');
+      status.innerText = 'Scanning active Kalshi markets... (10-30 seconds)';
+
+      try {
+        let url = '${KALSHI_API_BASE}/markets?status=open&limit=200';
+        let tickers = [];
+
+        while (url) {
+          const res = await fetch(url);
+          if (!res.ok) throw new Error('Fetch failed: ' + res.status);
+          const data = await res.json();
+
+          data.markets.forEach(m => {
+            if (m.status === 'active' || m.status === 'open') {
+              tickers.push(m.ticker);
+              // Extract series (first part before date/threshold)
+              const series = m.ticker.split(/[-T]/)[0].toLowerCase();
+              activeSeries.add(series);
+            }
+          });
+
+          url = data.cursor ? \`${KALSHI_API_BASE}/markets?status=open&limit=200&cursor=\${data.cursor}\` : null;
+        }
+
+        status.innerText = \`Scan complete! \${activeSeries.size} active series found. Ready for opportunities...\`;
+        console.log('Active series examples:', Array.from(activeSeries).slice(0, 5));
+      } catch (e) {
+        status.innerText = 'Scan error: ' + e.message + ' — try again or check console';
+        console.error(e);
+      }
+    }
+
+    // Simple redirect function - ONE CLICK, no dialogs, no inputs
+    function execute(series) {
+      if (!series) return;
+      const kalshiUrl = \`https://kalshi.com/markets/\${series}\`;
+      window.open(kalshiUrl, '_blank');
+      console.log('Redirected to:', kalshiUrl);
+    }
+
+    // Example: Simulate / receive opportunities (replace with your real logic)
+    // For demo, we show a fake one after scan - in real code, use WS or polling
+    socket.on('kalshi-update', (data) => {  // ← you can expand this later
+      const ticker = data.ticker || 'UNKNOWN';
+      if (ticker === 'UNKNOWN') return;
+
+      const series = ticker.split(/[-T]/)[0].toLowerCase();
+      if (!activeSeries.has(series)) return; // Only show active ones
+
+      const div = document.createElement('div');
+      div.className = 'opportunity';
+      div.innerHTML = \`
+        <strong>Opportunity:</strong> \${ticker}<br>
+        <em>Series:</em> \${series.toUpperCase()}<br>
+        <button onclick="execute('\${series}')">Execute</button>
+        <small>\${new Date().toLocaleTimeString()}</small>
+      \`;
+      document.getElementById('opportunities').prepend(div);
+    });
+
+    // For testing: add a fake opportunity after scan (remove later)
+    document.addEventListener('scanComplete', () => { // Custom event example
+      // Fake data - in real app, come from WS/API
+      const fakeTicker = 'KXHIGHDEN-26JAN20-T45'; // example
+      socket.emit('kalshi-update', { ticker: fakeTicker });
+    });
+  </script>
+</body>
+</html>
+  `);
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`ProbScout v1 running on port ${PORT}`);
+  console.log("Open Replit Webview → click 'Initiate Scan' → wait → click 'Execute'");
+});

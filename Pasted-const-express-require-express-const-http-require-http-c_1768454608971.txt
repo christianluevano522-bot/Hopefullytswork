@@ -1,0 +1,173 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const WebSocket = require('ws');
+const crypto = require('crypto');
+const fs = require('fs');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: "*" } });
+
+// ── CONFIG ────────────────────────────────────────────────────────────────
+const KALSHI_WS_URL = 'wss://trading-api.kalshi.com/trade-api/ws/v2'; // Production
+
+const API_KEY_ID       = 'YOUR_API_KEY_ID_HERE';                  // ← Replace!
+const PRIVATE_KEY_PATH = './kalshi_private_key.pem';
+let privateKey;
+try {
+  privateKey = fs.readFileSync(PRIVATE_KEY_PATH, 'utf8');
+} catch (e) {
+  console.error('Private key load failed:', e.message);
+}
+
+const MARKETS_TO_WATCH = [
+  'KXHIGHNY-25DEC25',   // Try a real active one; update as needed
+  'INX-26JAN26-5000',
+  // Add more...
+];
+
+// Signature (timestamp only for WS)
+function generateSignature(timestamp) {
+  if (!privateKey) return '';
+  const sign = crypto.createSign('RSA-SHA256');
+  sign.update(timestamp);
+  sign.end();
+  return sign.sign(privateKey, 'base64');
+}
+
+// WS connection
+let kalshiWS = null;
+
+function connectToKalshi() {
+  if (!privateKey) return console.error('No key - skipping connect');
+
+  const timestamp = Date.now().toString();
+  const signature = generateSignature(timestamp);
+
+  kalshiWS = new WebSocket(KALSHI_WS_URL, {
+    headers: {
+      'KALSHI-ACCESS-KEY': API_KEY_ID,
+      'KALSHI-ACCESS-SIGNATURE': signature,
+      'KALSHI-ACCESS-TIMESTAMP': timestamp
+    }
+  });
+
+  kalshiWS.on('open', () => {
+    console.log('Kalshi WS connected!');
+    kalshiWS.send(JSON.stringify({
+      type: 'subscribe',
+      channels: [
+        { name: 'ticker', market_tickers: MARKETS_TO_WATCH },
+        { name: 'orderbook_delta', market_tickers: MARKETS_TO_WATCH }
+      ]
+    }));
+  });
+
+  kalshiWS.on('message', (data) => {
+    try {
+      const msg = JSON.parse(data.toString());
+      console.log('Kalshi WS msg:', JSON.stringify(msg, null, 2)); // ← Debug: see exact format!
+      io.emit('kalshi-update', msg);
+    } catch (e) {}
+  });
+
+  kalshiWS.on('close', () => setTimeout(connectToKalshi, 5000));
+  kalshiWS.on('error', err => console.error('WS error:', err.message));
+}
+
+connectToKalshi();
+
+io.on('connection', socket => {
+  console.log('Browser connected');
+  socket.emit('status', 'Real-time feed active');
+});
+
+// Serve dashboard
+app.get('/', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ProbScout v1 Real-Time</title>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <style>
+    body { font-family: Arial; background:#0d1117; color:#c9d1d9; padding:20px; }
+    h1 { color:#58a6ff; }
+    #status { color:#f0c674; font-weight:bold; }
+    .opportunity { background:#21262d; padding:12px; margin:10px 0; border-left:4px solid #238636; border-radius:4px; }
+    button { background:#238636; color:white; border:none; padding:8px 16px; border-radius:6px; cursor:pointer; }
+    button:hover { background:#2ea043; }
+    #opportunities { max-height:500px; overflow-y:auto; }
+  </style>
+</head>
+<body>
+  <h1>⏣ PROBSCOUT_V1 – Real-Time Scanner</h1>
+  <p id="status">Connecting...</p>
+
+  <div class="section">
+    <h2>Opportunities (for testing)</h2>
+    <div id="opportunities">Waiting for live data...</div>
+    <button onclick="executeTrade('KXHIGHNY-25DEC25')">Test Redirect: KXHIGHNY-25DEC25</button>
+  </div>
+
+  <script>
+    const socket = io();
+
+    socket.on('connect', () => document.getElementById('status').innerText = 'Connected!');
+
+    socket.on('status', msg => document.getElementById('status').innerText = msg);
+
+    function executeTrade(ticker) {
+      if (!ticker) {
+        alert("No ticker available!");
+        return;
+      }
+      const url = "https://kalshi.com/markets/" + ticker;
+      if (confirm("Open Kalshi market: " + ticker + "?\\nURL: " + url)) {
+        window.open(url, '_blank');
+      }
+    }
+
+    socket.on('kalshi-update', data => {
+      console.log('Received update:', data); // ← Check browser console for ticker!
+
+      // Extract ticker from common fields
+      let ticker = data.ticker || data.market_ticker || data.event_ticker || null;
+
+      if (!ticker) return; // Skip if no ticker
+
+      let price = data.price || data.yes_price || 'N/A';
+      let volume = data.volume || data.day_volume || data.total_volume || 0;
+
+      // TEMP: Show EVERY update as "opportunity" for debugging (change back later)
+      const isOpportunity = true; // ← For testing; change to your real logic (e.g. volume > 1000)
+
+      if (isOpportunity) {
+        const div = document.createElement('div');
+        div.className = 'opportunity';
+        div.innerHTML = `
+          Ticker: <strong>${ticker}</strong><br>
+          Price: ${price}<br>
+          Volume: ${volume.toLocaleString()}<br>
+          <button onclick="executeTrade('${ticker}')">Execute Trade → Kalshi</button>
+          <small>${new Date().toLocaleTimeString()}</small>
+        `;
+        document.getElementById('opportunities').prepend(div);
+        if (document.getElementById('opportunities').children.length > 30) {
+          document.getElementById('opportunities').removeChild(document.getElementById('opportunities').lastChild);
+        }
+      }
+    });
+  </script>
+</body>
+</html>
+  `);
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`Running on port ${PORT} → open Replit Webview`);
+});

@@ -1,0 +1,168 @@
+import os
+import datetime
+from flask import Flask, jsonify
+
+# Try to import the recommended current SDK
+try:
+    from kalshi_python_sync import Configuration, KalshiClient
+except ImportError:
+    # Fallback to older name if you installed the deprecated version
+    try:
+        from kalshi_python import Configuration, KalshiClient
+    except ImportError:
+        print("Kalshi SDK not found. Run in Shell: pip install kalshi_python_sync")
+
+app = Flask(__name__)
+
+# ────────────────────────────────────────────────────────────
+# Kalshi API Configuration
+# ────────────────────────────────────────────────────────────
+config = Configuration(
+    host="https://demo-api.kalshi.co/trade-api/v2"   # ← DEMO for testing (safe)
+    # For real live markets: "https://api.elections.kalshi.com/trade-api/v2"
+)
+
+# 1. Private key file (you must upload this yourself)
+PRIVATE_KEY_PATH = 'kalshi_private.pem'  # ← CHANGE THIS if your file has different name
+try:
+    with open(PRIVATE_KEY_PATH, "r") as f:
+        config.private_key_pem = f.read()
+except FileNotFoundError:
+    print(f"ERROR: Private key file not found. Upload it as '{PRIVATE_KEY_PATH}'")
+
+# 2. API Key ID from Replit Secrets
+config.api_key_id = os.environ.get('KALSHI_API_KEY_ID')
+if not config.api_key_id:
+    print("ERROR: Missing KALSHI_API_KEY_ID in Replit Secrets")
+
+# Create authenticated client
+try:
+    client = KalshiClient(config)
+except Exception as e:
+    print(f"Kalshi client initialization failed: {e}")
+    client = None
+
+# ────────────────────────────────────────────────────────────
+# Helper: Calculate time remaining until market closes
+# ────────────────────────────────────────────────────────────
+def calculate_time_left(close_time_str):
+    try:
+        close_time = datetime.datetime.fromisoformat(close_time_str.replace('Z', '+00:00'))
+        delta = close_time - datetime.datetime.now(datetime.timezone.utc)
+        if delta.total_seconds() <= 0:
+            return "Expired"
+        hours = delta.seconds // 3600
+        minutes = (delta.seconds % 3600) // 60
+        if delta.days > 0:
+            return f"{delta.days}d {hours}h"
+        return f"{hours}h {minutes}m"
+    except:
+        return "N/A"
+
+# ────────────────────────────────────────────────────────────
+# Fetch all currently open markets
+# ────────────────────────────────────────────────────────────
+def fetch_markets():
+    if client is None:
+        return []
+    try:
+        # Get up to 500 open markets at once (highest limit allowed)
+        response = client.get_markets(status="open", limit=500)
+        return response.markets if hasattr(response, 'markets') else []
+    except Exception as e:
+        print(f"Error fetching markets: {e}")
+        return []
+
+# ────────────────────────────────────────────────────────────
+# Scan for top 10 high-probability bets
+# ────────────────────────────────────────────────────────────
+def scan_high_prob_bets(markets, min_prob=0.85, min_volume=5000, max_results=10):
+    opportunities = []
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    for market in markets:
+        if not hasattr(market, 'close_time') or not market.close_time:
+            continue
+
+        close_time = datetime.datetime.fromisoformat(market.close_time.replace('Z', '+00:00'))
+        if close_time <= now:
+            continue
+
+        volume = getattr(market, 'volume', 0) or 0
+        if volume < min_volume:
+            continue
+
+        yes_prob = (getattr(market, 'yes_bid', 0) or 0) / 100.0
+        no_prob = (getattr(market, 'no_bid', 0) or 0) / 100.0
+
+        prob, direction = max((yes_prob, 'YES'), (no_prob, 'NO'), key=lambda x: x[0])
+
+        if prob >= min_prob:
+            opportunities.append({
+                'ticker': market.ticker,
+                'title': market.title,
+                'bet': direction,
+                'prob': round(prob * 100, 1),
+                'volume': volume,
+                'time_left': calculate_time_left(market.close_time)
+            })
+
+    # Sort: highest probability first, then highest volume
+    opportunities.sort(key=lambda x: (-x['prob'], -x['volume']))
+    return opportunities[:max_results]
+
+# ────────────────────────────────────────────────────────────
+# Routes
+# ────────────────────────────────────────────────────────────
+@app.route('/')
+def home():
+    return """
+    <html>
+    <head><title>Kalshi ProbScout</title></head>
+    <body style="font-family:Arial;">
+        <h1>Kalshi High-Probability Scanner</h1>
+        <button onclick="
+            document.getElementById('results').innerHTML = 'Scanning...';
+            fetch('/scan')
+                .then(r => r.json())
+                .then(d => {
+                    let html = '';
+                    if (d.status === 'success') {
+                        html = `<h3>Found ${d.found} high-prob bets</h3>`;
+                        d.bets.forEach(b => {
+                            html += `<div style='margin:12px 0; padding:12px; border:1px solid #ccc; border-radius:6px;'>
+                                <strong>${b.ticker}</strong> – ${b.title}<br>
+                                <strong>Bet ${b.bet}</strong> @ <strong>${b.prob}%</strong><br>
+                                Volume: $${b.volume.toLocaleString()} | Time left: ${b.time_left}
+                            </div>`;
+                        });
+                    } else {
+                        html = `<p style='color:red;'>Error: ${d.message}</p>`;
+                    }
+                    document.getElementById('results').innerHTML = html;
+                })
+                .catch(e => document.getElementById('results').innerHTML = '<p style=\"color:red;\">Failed to connect</p>');
+        ">Start Scanner</button>
+        <div id="results" style="margin-top:20px;"></div>
+    </body>
+    </html>
+    """
+
+@app.route('/scan')
+def scan():
+    try:
+        markets = fetch_markets()
+        top_bets = scan_high_prob_bets(markets)
+        return jsonify({
+            'status': 'success',
+            'found': len(top_bets),
+            'bets': top_bets
+        })
+    except Exception as e:
+        return jsonify({
+            'status': 'error',
+            'message': str(e)
+        })
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=8080, debug=True)

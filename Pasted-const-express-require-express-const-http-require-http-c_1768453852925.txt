@@ -1,0 +1,142 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const WebSocket = require('ws');
+const crypto = require('crypto');
+const fs = require('fs');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: "*" } });
+
+// ── CONFIG (CHANGE THESE!) ───────────────────────────────────────────────
+const KALSHI_WS_URL = 'wss://trading-api.kalshi.com/trade-api/ws/v2'; // Production
+// const KALSHI_WS_URL = 'wss://demo-api.kalshi.co/trade-api/ws/v2';      // Demo
+
+const API_KEY_ID       = 'YOUR_API_KEY_ID_HERE';                  // ← Replace
+const PRIVATE_KEY_PATH = './kalshi_private_key.pem';              // Upload .pem file to Replit root
+const privateKey       = fs.readFileSync(PRIVATE_KEY_PATH, 'utf8');
+
+const MARKETS_TO_WATCH = [
+  'INX-26JAN26-5000',     // Example — replace with real tickers you care about
+  'PRES-2028-WINNER',
+  // Add 5–20 max to start (avoid rate limits)
+];
+
+// ── SIGNATURE (Kalshi WS uses timestamp only for handshake) ──────────────
+function generateSignature(timestamp) {
+  const sign = crypto.createSign('RSA-SHA256');
+  sign.update(timestamp);
+  sign.end();
+  return sign.sign(privateKey, 'base64');
+}
+
+// ── KALSHI WS CONNECTION ─────────────────────────────────────────────────
+let kalshiWS = null;
+
+function connectToKalshi() {
+  const timestamp = Date.now().toString();
+  const signature = generateSignature(timestamp);
+
+  const headers = {
+    'KALSHI-ACCESS-KEY': API_KEY_ID,
+    'KALSHI-ACCESS-SIGNATURE': signature,
+    'KALSHI-ACCESS-TIMESTAMP': timestamp,
+  };
+
+  kalshiWS = new WebSocket(KALSHI_WS_URL, { headers });
+
+  kalshiWS.on('open', () => {
+    console.log('Kalshi WS Connected!');
+    const sub = {
+      type: 'subscribe',
+      channels: [
+        { name: 'ticker', market_tickers: MARKETS_TO_WATCH },
+        { name: 'orderbook_delta', market_tickers: MARKETS_TO_WATCH }
+      ]
+    };
+    kalshiWS.send(JSON.stringify(sub));
+  });
+
+  kalshiWS.on('message', (data) => {
+    try {
+      const msg = JSON.parse(data);
+      console.log('Kalshi:', msg);
+      io.emit('kalshi-update', msg); // Push live to all browsers
+    } catch (e) {}
+  });
+
+  kalshiWS.on('close', () => {
+    console.log('Kalshi closed → reconnecting...');
+    setTimeout(connectToKalshi, 5000);
+  });
+
+  kalshiWS.on('error', (err) => console.error('Kalshi error:', err));
+}
+
+connectToKalshi();
+
+// ── SOCKET.IO CLIENT CONNECTION ──────────────────────────────────────────
+io.on('connection', (socket) => {
+  console.log('Browser connected');
+  socket.emit('status', 'Real-time Kalshi feed active');
+});
+
+// ── SERVE EMBEDDED FRONTEND ──────────────────────────────────────────────
+app.get('/', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>ProbScout v1 - Real-Time</title>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; background:#111; color:#eee; padding:20px; }
+    h1 { color:#0f0; }
+    #status { color:#ff0; }
+    .market { background:#222; padding:10px; margin:10px 0; border-radius:8px; }
+  </style>
+</head>
+<body>
+  <h1>⏣ PROBSCOUT_V1 – Real-Time Kalshi Scanner</h1>
+  <p id="status">Connecting...</p>
+  <div id="markets"></div>
+
+  <script>
+    const socket = io();
+
+    socket.on('connect', () => {
+      document.getElementById('status').innerText = 'Connected! Waiting for live data...';
+    });
+
+    socket.on('status', (msg) => {
+      document.getElementById('status').innerText = msg;
+    });
+
+    socket.on('kalshi-update', (data) => {
+      const container = document.getElementById('markets');
+      const div = document.createElement('div');
+      div.className = 'market';
+      div.innerHTML = \`
+        <strong>Ticker:</strong> \${data.market_ticker || 'N/A'}<br>
+        <strong>Type:</strong> \${data.type || data.channel || 'Unknown'}<br>
+        <strong>Price/Last:</strong> \${data.price || data.yes_price || 'N/A'}<br>
+        <strong>Volume/Update:</strong> \${data.volume || data.count || 'N/A'}<br>
+        <small>\${new Date().toLocaleTimeString()}</small>
+      \`;
+      container.prepend(div); // Newest on top
+      // Optional: Limit to last 50 entries
+      if (container.children.length > 50) container.removeChild(container.lastChild);
+    });
+  </script>
+</body>
+</html>
+  `);
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`ProbScout running at http://localhost:${PORT}`);
+});

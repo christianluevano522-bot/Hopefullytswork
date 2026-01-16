@@ -1,0 +1,123 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: "*" } });
+
+const KALSHI_API_BASE = 'https://trading-api.kalshi.com/trade-api/v2';
+
+io.on('connection', (socket) => {
+  console.log('Browser connected');
+  socket.emit('status', 'Ready — click Initiate Scan to scan all active markets');
+});
+
+app.get('/', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>ProbScout v1 – Market Scanner</title>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <style>
+    body { font-family: Arial; background:#0d1117; color:#c9d1d9; padding:20px; }
+    h1 { color:#58a6ff; text-align:center; }
+    #status { color:#f0c674; font-weight:bold; text-align:center; margin:15px 0; }
+    button { background:#238636; color:white; border:none; padding:10px 20px; margin:10px; border-radius:6px; cursor:pointer; font-size:16px; }
+    button:hover { background:#2ea043; }
+    .opportunity { background:#21262d; padding:15px; margin:12px 0; border-left:5px solid #238636; border-radius:6px; }
+    #opportunities { max-height:600px; overflow-y:auto; }
+  </style>
+</head>
+<body>
+  <h1>⏣ PROBSCOUT_V1</h1>
+  <p id="status">Waiting...</p>
+
+  <button onclick="initiateScan()">Initiate Scan</button>
+
+  <div>
+    <h2>Top 10 Opportunities (from all active markets)</h2>
+    <div id="opportunities">Scan to see results...</div>
+  </div>
+
+  <script>
+    const socket = io();
+    let activeMarkets = []; // Full list of active tickers/series
+
+    socket.on('status', (msg) => {
+      document.getElementById('status').innerText = msg;
+    });
+
+    async function initiateScan() {
+      const status = document.getElementById('status');
+      status.innerText = 'Scanning ALL active Kalshi markets (paginating through everything)...';
+
+      try {
+        let url = '${KALSHI_API_BASE}/markets?status=open&limit=200';
+        let markets = [];
+
+        while (url) {
+          const res = await fetch(url);
+          if (!res.ok) throw new Error('API error: ' + res.status);
+          const data = await res.json();
+
+          markets = markets.concat(data.markets.filter(m => m.status === 'open' || m.status === 'active'));
+          url = data.cursor ? \`${KALSHI_API_BASE}/markets?status=open&limit=200&cursor=\${data.cursor}\` : null;
+        }
+
+        activeMarkets = markets;
+        status.innerText = \`Full scan complete! \${activeMarkets.length} active markets found.\`;
+
+        // Now show top 10 (example: sort by ticker, prioritize weather)
+        const sorted = activeMarkets
+          .sort((a, b) => a.ticker.localeCompare(b.ticker)) // Simple sort; change to volume if we fetch more
+          .filter(m => m.ticker.includes('kxhigh')) // Prioritize weather for demo
+          .slice(0, 10); // Top 10
+
+        const oppsDiv = document.getElementById('opportunities');
+        oppsDiv.innerHTML = '';
+
+        sorted.forEach(m => {
+          const series = m.ticker.split(/[-T]/)[0].toLowerCase();
+          const div = document.createElement('div');
+          div.className = 'opportunity';
+          div.innerHTML = \`
+            <strong>Ticker:</strong> \${m.ticker}<br>
+            <strong>Title:</strong> \${m.title || 'N/A'}<br>
+            <button onclick="execute('\${series}')">Execute</button>
+          \`;
+          oppsDiv.appendChild(div);
+        });
+
+        if (sorted.length === 0) {
+          oppsDiv.innerHTML = 'No high-priority opportunities found (try adjusting filters).';
+        }
+      } catch (e) {
+        status.innerText = 'Scan error: ' + e.message;
+        console.error(e);
+      }
+    }
+
+    // One-click to correct series URL (with slug for weather)
+    function execute(series) {
+      let slug = '';
+      if (series.includes('kxhighden')) slug = '/highest-temperature-in-denver';
+      else if (series.includes('kxhighny')) slug = ''; // plain works
+      else if (series.includes('kxhighchi')) slug = '/highest-temperature-in-chicago';
+
+      const kalshiUrl = \`https://kalshi.com/markets/\${series}\${slug}\`;
+      window.open(kalshiUrl, '_blank');
+    }
+  </script>
+</body>
+</html>
+  `);
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`ProbScout running on port ${PORT}`);
+});
